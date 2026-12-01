@@ -10,13 +10,21 @@ const {
   readBoundedRegularFile,
 } = require('../../scripts/read-bounded-regular-file');
 
+const safeFileFlags = Boolean(
+  fs.constants.O_NOFOLLOW && fs.constants.O_NONBLOCK,
+);
+
+function testRead(name, run) {
+  test(name, { skip: !safeFileFlags && 'requires safe file-open flags' }, run);
+}
+
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kcc-safe-read-'));
   t.after(() => fs.rmSync(root, { force: true, recursive: true }));
   return root;
 }
 
-test('bounded reader returns exact regular-file bytes and text', t => {
+testRead('bounded reader returns exact file bytes and text', t => {
   const root = fixture(t);
   const file = path.join(root, 'notice.txt');
   fs.writeFileSync(file, 'license\n');
@@ -35,7 +43,7 @@ test('bounded reader returns exact regular-file bytes and text', t => {
   );
 });
 
-test('bounded reader rejects non-files, symlinks, and unsafe sizes', t => {
+testRead('bounded reader rejects non-files, symlinks, and sizes', t => {
   const root = fixture(t);
   const empty = path.join(root, 'empty');
   const oversized = path.join(root, 'oversized');
@@ -64,7 +72,7 @@ test('bounded reader rejects non-files, symlinks, and unsafe sizes', t => {
   }
 });
 
-test('bounded reader rejects a pathname replacement during the read', t => {
+testRead('bounded reader rejects pathname replacement', t => {
   const root = fixture(t);
   const file = path.join(root, 'artifact');
   const replacement = path.join(root, 'replacement');
@@ -91,7 +99,7 @@ test('bounded reader rejects a pathname replacement during the read', t => {
   assert.equal(fs.readFileSync(file, 'utf8'), 'replaced');
 });
 
-test('bounded reader rejects truncation and an in-place change', t => {
+testRead('bounded reader rejects truncation and in-place changes', t => {
   const root = fixture(t);
   const file = path.join(root, 'artifact');
   fs.writeFileSync(file, 'abcdef');
@@ -144,31 +152,41 @@ test('bounded reader rejects truncation and an in-place change', t => {
   );
 });
 
+testRead('bounded reader rejects a FIFO without blocking', t => {
+  const root = fixture(t);
+  const fifo = path.join(root, 'fifo');
+  const creation = spawnSync('mkfifo', [fifo], { encoding: 'utf8' });
+  if (creation.error?.code === 'ENOENT') {
+    t.skip('mkfifo is unavailable');
+    return;
+  }
+  assert.equal(creation.status, 0, creation.stderr);
+
+  const helper = require.resolve('../../scripts/read-bounded-regular-file');
+  const script = [
+    'const { readBoundedRegularFile } = require(process.argv[1]);',
+    'readBoundedRegularFile(process.argv[2], { maxBytes: 16 });',
+  ].join('');
+  const result = spawnSync(process.execPath, ['-e', script, helper, fifo], {
+    encoding: 'utf8',
+    timeout: 1_000,
+  });
+
+  assert.notEqual(result.error?.code, 'ETIMEDOUT');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /expected a regular file/);
+});
+
 test(
-  'bounded reader rejects a FIFO without blocking',
-  { skip: process.platform === 'win32' },
+  'bounded reader refuses to open files without both safe flags',
+  { skip: safeFileFlags },
   t => {
-    const root = fixture(t);
-    const fifo = path.join(root, 'fifo');
-    const creation = spawnSync('mkfifo', [fifo], { encoding: 'utf8' });
-    if (creation.error?.code === 'ENOENT') {
-      t.skip('mkfifo is unavailable');
-      return;
-    }
-    assert.equal(creation.status, 0, creation.stderr);
+    const file = path.join(fixture(t), 'notice.txt');
+    fs.writeFileSync(file, 'license\n');
 
-    const helper = require.resolve('../../scripts/read-bounded-regular-file');
-    const script = [
-      'const { readBoundedRegularFile } = require(process.argv[1]);',
-      'readBoundedRegularFile(process.argv[2], { maxBytes: 16 });',
-    ].join('');
-    const result = spawnSync(process.execPath, ['-e', script, helper, fifo], {
-      encoding: 'utf8',
-      timeout: 1_000,
+    assert.throws(() => readBoundedRegularFile(file, { maxBytes: 8 }), {
+      code: 'ERR_UNSAFE_FILE',
+      message: /platform lacks required no-follow or nonblocking file flags/,
     });
-
-    assert.notEqual(result.error?.code, 'ETIMEDOUT');
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /expected a regular file/);
   },
 );

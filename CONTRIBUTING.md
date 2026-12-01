@@ -10,29 +10,35 @@ credentials. Keep pull requests narrow and explain the trust-boundary impact.
 corepack enable
 corepack prepare yarn@1.22.22 --activate
 yarn install --frozen-lockfile
-cp .env.sample .env
 export KCC_TARGET_USER_ID=1234567890
+export KCC_RELEASE_COMMIT="$(git rev-parse HEAD)"
 yarn test:ci
 ```
 
-Node 22.22.x is the supported runtime. Unit tests and CI must not need network
-access or secrets.
+Node 22.22.x is the supported runtime. Run full CI and release checks on
+Linux, where artifact inspection can use no-follow and nonblocking file opens.
+Unit tests and the quality checks in `yarn test:ci` run without external
+services or secrets once dependencies are installed.
 
 ## Required checks
 
 ```bash
 yarn lint
 yarn test:unit
-yarn build --public-target-user-id 1234567890
-KCC_TARGET_USER_ID=1234567890 yarn verify:artifact
+yarn build --public-target-user-id "$KCC_TARGET_USER_ID" --release-commit "$KCC_RELEASE_COMMIT"
+yarn verify:artifact
+yarn verify:licenses
+yarn smoke:artifact
 yarn check:repository
 yarn audit:production
 yarn audit:all
 docker compose config --quiet
 ```
 
-`yarn test:ci` combines the first five checks. Do not weaken, skip, or mark a
-check `continue-on-error` merely to merge a change.
+`yarn test:ci` runs preflight, formatting, and the quality checks through
+`yarn check:repository`. The audits use the registry and the Compose check
+uses Docker. Do not weaken, skip, or mark a check `continue-on-error` merely to
+merge a change.
 
 ## Design rules
 

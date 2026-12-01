@@ -2,18 +2,19 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { KoiiStorageClient } = require('@_koii/storage-task-sdk');
+const { EVIDENCE_PROVIDER } = require('../../config/consensus');
 const Data = require('../../model/data');
 const { withRetry } = require('../../lib/retry');
 const { isValidCID } = require('../../lib/cid');
-const { isValidSubmitterPublicKey } = require('../../lib/proof-validation');
 const {
-  XApiClient,
-  XApiRequestError,
-  OBSERVATION_RECORD_KEYS,
-} = require('./client');
+  DEFAULT_PROOF_LIMITS,
+  isValidSubmitterPublicKey,
+  validateProofPayload,
+} = require('../../lib/proof-validation');
+const { XApiClient, XApiRequestError } = require('./client');
 const { normalizeId, normalizeRound } = require('./normalization');
 
-const MAX_OBSERVATIONS_PER_ROUND = 1;
+const MAX_OBSERVATIONS_PER_ROUND = DEFAULT_PROOF_LIMITS.maxItems;
 const DEFAULT_MAX_30_DAY_IDS = 1500000;
 const ROLLING_WINDOW_SECONDS = 30 * 24 * 60 * 60;
 const DEFAULT_STORAGE_UPLOAD_TIMEOUT_MS = 60000;
@@ -183,13 +184,7 @@ class XApiAdapter {
         await this.observations.getItem({ id: `round:${round}` })
       )?.[0];
       if (existing) {
-        this._validateCanonicalRecords(
-          existing.records,
-          round,
-          targetUserId,
-          this.submitterPublicKey,
-          this.taskId,
-        );
+        this._validateCanonicalRecords(existing.records, round, targetUserId);
         return existing.records;
       }
       const records = await this.client.observeUserId(targetUserId, round, {
@@ -204,13 +199,7 @@ class XApiAdapter {
           'X API observer returned more records than the configured round bound',
         );
       }
-      this._validateCanonicalRecords(
-        records,
-        round,
-        targetUserId,
-        this.submitterPublicKey,
-        this.taskId,
-      );
+      this._validateCanonicalRecords(records, round, targetUserId);
       await this.observations.create(
         {
           id: `round:${round}`,
@@ -280,34 +269,27 @@ class XApiAdapter {
         'Refusing to upload an observation set above the configured round bound',
       );
     }
-    const sortedRecords = records
-      .slice()
-      .sort((left, right) => left.tweetId.localeCompare(right.tweetId));
-
-    const targetUserId = normalizeId(sortedRecords[0]?.targetUserId);
-    this._validateCanonicalRecords(
-      sortedRecords,
-      normalizedRound,
-      targetUserId,
-      this.submitterPublicKey,
-      this.taskId,
-    );
-    const serializedRecords = JSON.stringify(sortedRecords);
+    const targetUserId = normalizeId(records[0]?.targetUserId);
+    this._validateCanonicalRecords(records, normalizedRound, targetUserId);
+    const serializedRecords = JSON.stringify(records);
     const payloadDigest = crypto
       .createHash('sha256')
       .update(serializedRecords)
       .digest('hex');
     await this._reserveRollingIds(
       normalizedRound,
-      sortedRecords.length,
+      records.length,
       payloadDigest,
     );
 
     const namespaceWrapper = this._namespaceWrapper();
-    const basePath = await namespaceWrapper.getBasePath();
     const controller = this._createController();
     let submissionDirectory = null;
     try {
+      if (this.stopped) controller.abort();
+      throwIfAborted(controller.signal);
+      const basePath = await namespaceWrapper.getBasePath();
+      throwIfAborted(controller.signal);
       submissionDirectory = await fs.promises.mkdtemp(
         path.join(basePath, 'x-api-submission-'),
       );
@@ -315,6 +297,7 @@ class XApiAdapter {
       await fs.promises.writeFile(filePath, serializedRecords, {
         encoding: 'utf8',
         mode: 0o600,
+        signal: controller.signal,
       });
       const cid = await withRetry(
         async () => {
@@ -326,6 +309,7 @@ class XApiAdapter {
           throwIfAborted(controller.signal);
           const client = this._getStorageClient();
           const submitter = await namespaceWrapper.getSubmitterAccount();
+          throwIfAborted(controller.signal);
           if (submitter?.publicKey?.toBase58?.() !== this.submitterPublicKey) {
             throw new Error('Koii submitter account changed after observation');
           }
@@ -377,6 +361,7 @@ class XApiAdapter {
           maxRetries: this.storageUploadMaxRetries,
           baseDelayMs: 1000,
           label: 'X API observation upload',
+          signal: controller.signal,
           shouldRetry: error =>
             !(error instanceof StorageUploadTimeoutError) &&
             !(error instanceof XApiRequestError && error.code === 'ABORTED'),
@@ -386,13 +371,16 @@ class XApiAdapter {
         id: `proof:${normalizedRound}`,
         round: normalizedRound,
         proof_cid: cid,
-        recordCount: sortedRecords.length,
+        recordCount: records.length,
         payloadDigest,
       });
       await this.proofs.deleteBeforeRound(
         Math.max(0, normalizedRound - this.retentionRounds + 1),
       );
       return cid;
+    } catch (error) {
+      throwIfAborted(controller.signal);
+      throw error;
     } finally {
       this._releaseController(controller);
       if (submissionDirectory) {
@@ -416,42 +404,23 @@ class XApiAdapter {
     }
   }
 
-  _validateCanonicalRecords(
-    records,
-    round,
-    targetUserId,
-    submitterPublicKey,
-    taskId,
-  ) {
-    if (!Array.isArray(records) || !normalizeId(targetUserId)) {
-      throw new Error('Observation set has an invalid target');
-    }
-    const seenIds = new Set();
-    for (const record of records) {
-      const exactKeys = Object.keys(record || {}).sort();
-      const tweetId = normalizeId(record?.tweetId);
-      if (
-        exactKeys.length !== OBSERVATION_RECORD_KEYS.length ||
-        exactKeys.some(
-          (key, index) => key !== OBSERVATION_RECORD_KEYS[index],
-        ) ||
-        record.schemaVersion !== 1 ||
-        record.provider !== 'x-api-v2' ||
-        record.action !== 'observe' ||
-        normalizeId(record.id) !== tweetId ||
-        seenIds.has(tweetId) ||
-        record.round !== round ||
-        normalizeId(record.targetUserId) !== normalizeId(targetUserId) ||
-        record.submitterPublicKey !== submitterPublicKey ||
-        !isValidSubmitterPublicKey(record.submitterPublicKey) ||
-        record.taskId !== taskId ||
-        !isValidSubmitterPublicKey(record.taskId)
-      ) {
-        throw new Error(
-          'Refusing to persist or upload malformed observation records',
-        );
-      }
-      seenIds.add(tweetId);
+  _validateCanonicalRecords(records, round, targetUserId) {
+    // An empty timeline can be frozen locally, but cannot produce a proof.
+    if (Array.isArray(records) && records.length === 0) return;
+    try {
+      validateProofPayload(records, {
+        round,
+        expectedTarget: { userId: targetUserId },
+        expectedProvider: EVIDENCE_PROVIDER,
+        submitterPublicKey: this.submitterPublicKey,
+        taskId: this.taskId,
+        limits: { maxItems: this.maxObservations },
+      });
+    } catch (cause) {
+      throw new Error(
+        'Refusing to persist or upload malformed observation records',
+        { cause },
+      );
     }
   }
 

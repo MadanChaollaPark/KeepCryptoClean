@@ -62,4 +62,19 @@ describe('withRetry', () => {
     );
     assert.equal(attempts, 1);
   });
+
+  it('cancels a pending retry delay', { timeout: 2000 }, async () => {
+    const controller = new AbortController();
+    let attempts = 0;
+    const request = withRetry(
+      () => {
+        attempts++;
+        throw new Error('retryable');
+      },
+      { baseDelayMs: 30_000, signal: controller.signal },
+    );
+    setImmediate(() => controller.abort());
+    await assert.rejects(request, { name: 'AbortError' });
+    assert.equal(attempts, 1);
+  });
 });

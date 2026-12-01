@@ -43,27 +43,32 @@ test('patched storage SDK rejects a chunked response above one MiB', async () =>
   );
 });
 
-test('patched storage SDK keeps its timeout active while streaming the body', async () => {
-  const server = http.createServer((_request, response) => {
-    response.writeHead(200, { 'content-type': 'application/octet-stream' });
-    response.write('partial');
+test('patched storage SDK keeps its timeout active while streaming the body', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(globalThis, 'fetch', async (_url, { signal }) => {
+    return new Response(
+      new ReadableStream({
+        start(stream) {
+          stream.enqueue(new Uint8Array([1]));
+          signal.addEventListener('abort', () => stream.error(signal.reason), {
+            once: true,
+          });
+        },
+      }),
+    );
   });
-  servers.add(server);
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address();
   const client = KoiiStorageClient.getInstance({ debug: false });
   const response = await client.fetchWithTimeout(
-    `http://127.0.0.1:${port}/slow`,
+    'https://storage.example.invalid/slow',
     {},
     50,
   );
-  await assert.rejects(
+  const rejected = assert.rejects(
     client.readLimitedResponse(response, 1024 * 1024),
     error => error?.name === 'AbortError',
   );
-  server.closeAllConnections?.();
-  await new Promise(resolve => server.close(resolve));
-  servers.delete(server);
+  t.mock.timers.tick(50);
+  await rejected;
 });
 
 test('patched storage SDK composes a caller AbortSignal into fetches', async () => {

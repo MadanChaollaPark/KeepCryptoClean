@@ -277,12 +277,11 @@ describe('XApiAdapter production contract', () => {
 
   it('rejects non-canonical client output before any database write', async () => {
     const dataStore = store();
+    let records;
     const adapter = new XApiAdapter({
       client: {
         observeUserId() {
-          return Promise.resolve([
-            { ...observation(), text: 'must never persist' },
-          ]);
+          return Promise.resolve(records);
         },
       },
       submitterPublicKey: SUBMITTER,
@@ -292,16 +291,24 @@ describe('XApiAdapter production contract', () => {
       quotaStore: store(),
       now: () => 1783904400,
     });
-    await assert.rejects(
-      () =>
-        adapter.search({
-          targetUserId: '42',
-          round: 4,
-          submitterPublicKey: SUBMITTER,
-          taskId: TASK_ID,
-        }),
-      /Refusing to persist or upload malformed observation records/,
-    );
+    for (const response of [
+      [{ ...observation(), text: 'must never persist' }],
+      [{ ...observation(), id: 'invalid', tweetId: 'invalid' }],
+      [{ ...observation(), id: 123, tweetId: 123 }],
+      Array(1),
+    ]) {
+      records = response;
+      await assert.rejects(
+        () =>
+          adapter.search({
+            targetUserId: '42',
+            round: 4,
+            submitterPublicKey: SUBMITTER,
+            taskId: TASK_ID,
+          }),
+        /Refusing to persist or upload malformed observation records/,
+      );
+    }
     assert.equal(dataStore.records.length, 0);
   });
 

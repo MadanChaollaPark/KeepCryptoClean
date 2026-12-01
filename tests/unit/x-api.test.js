@@ -5,6 +5,7 @@ const {
   XApiClient,
   XApiPolicyError,
   XApiRequestError,
+  abortableSleep,
   DEFAULT_MAX_RESPONSE_BYTES,
   OBSERVATION_RECORD_KEYS,
 } = require('../../adapters/x-api/client');
@@ -35,6 +36,22 @@ function record() {
 }
 
 describe('read-only X API observations', () => {
+  it('cancels backoff even when an injected sleep aborts synchronously', async () => {
+    const controller = new AbortController();
+    const waiting = abortableSleep(
+      () => {
+        controller.abort();
+        return new Promise(() => {});
+      },
+      30_000,
+      controller.signal,
+    );
+    await assert.rejects(
+      waiting,
+      error => error instanceof XApiRequestError && error.code === 'ABORTED',
+    );
+  });
+
   it('emits only the nine policy-permitted ID/task metadata fields', async () => {
     const client = new XApiClient({
       bearerToken: 'read-token',
@@ -248,6 +265,36 @@ describe('read-only X API observations', () => {
     assert.equal((await client.getTweet('123')).id, '123');
     assert.deepEqual(delays, [30000]);
     assert.equal(calls, 2);
+  });
+
+  it('rejects non-canonical proof IDs and rounds before making a read', async () => {
+    let calls = 0;
+    const client = new XApiClient({
+      bearerToken: 'read-token',
+      transport: {
+        async get() {
+          calls++;
+          return { data: { data: [{ id: '123', author_id: '42' }] } };
+        },
+      },
+    });
+    const context = {
+      round: 4,
+      target: { userId: '42' },
+      submitterPublicKey: SUBMITTER,
+      taskId: TASK_ID,
+    };
+    for (const proof of [
+      { ...record(), id: 123, tweetId: 123 },
+      { ...record(), round: '4' },
+      { ...record(), targetUserId: 42 },
+    ]) {
+      assert.equal(
+        await client.verifyObservationBatch([proof], context),
+        false,
+      );
+    }
+    assert.equal(calls, 0);
   });
 
   it('retries transient no-response network failures but not ordinary 4xx errors', async () => {
