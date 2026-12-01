@@ -1,10 +1,10 @@
 # Dependency advisory register
 
-Last reviewed: 2026-07-13
+Last reviewed: 2026-12-01
 
 Owner: repository maintainer
 
-Next review: 2026-08-13 or immediately when Koii publishes compatible updates
+Next review: 2027-01-01 or immediately when Koii publishes compatible updates
 
 `yarn audit:production` and `yarn audit:all` fail on every high or critical
 production or toolchain advisory. Yarn reports the lower-severity advisories
@@ -33,3 +33,14 @@ previous deployment CLI was removed rather than carrying its vulnerable
 toolchain. Remove a resolution only after confirming the upstream range
 resolves to an equal or newer safe version and rerunning the full testnet
 release gate.
+
+The December 2026 refresh upgrades Axios and its redirect handler, the
+Express request-processing packages, the Orca client's Socket.IO parser,
+and affected build-tool dependencies. The production and full-toolchain
+audits still report only the advisory IDs in this register.
+
+For migration, reinstall with `yarn install --frozen-lockfile` and rebuild the
+bundle so its license inventory matches the lockfile. A source rollback must
+revert `package.json`, `yarn.lock`, and `LICENSES/bundle-identities.txt`
+together. The dependency and Koii test-task gates apply before releasing
+either build.

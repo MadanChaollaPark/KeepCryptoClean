@@ -5,6 +5,16 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Use the same canonical proof validation before local storage, upload, and
+  live verification.
+- Cancel pending retry delays when observation or storage work is aborted.
+- Check advisory details at every severity and reject incomplete Yarn audit
+  output.
+- Update Axios and transitive runtime and build packages to versions that
+  clear the high and critical dependency audit findings.
+
 ### Security
 
 - Remote history remediation and credential/session rotation remain an operator
