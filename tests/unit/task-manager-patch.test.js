@@ -81,9 +81,11 @@ test('task-manager exits nonzero when administered startup cannot reach Task Nod
       '',
       '1',
     ],
-    { encoding: 'utf8', timeout: 5000 },
+    // Starting a separate Node process and loading the Koii SDK is slower on
+    // shared or emulated runners. The child still has to exit with status 1.
+    { encoding: 'utf8', timeout: 20_000 },
   );
-  assert.equal(child.error?.code, undefined, child.error?.message);
+  assert.ifError(child.error);
   assert.equal(child.status, 1, `${child.stdout}\n${child.stderr}`);
 });
 
