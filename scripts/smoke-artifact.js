@@ -2,10 +2,12 @@
 
 const { spawn } = require('node:child_process');
 const path = require('node:path');
+const { performance } = require('node:perf_hooks');
 
 const root = path.resolve(__dirname, '..');
 const port = 30_000 + (process.pid % 20_000);
 const baseUrl = `http://127.0.0.1:${port}`;
+const healthTimeoutMs = 20_000;
 const childEnv = { ...process.env, NODE_ENV: 'test' };
 delete childEnv.X_API_BEARER_TOKEN;
 const child = spawn(
@@ -34,8 +36,9 @@ async function request(pathname) {
 }
 
 async function waitForHealth() {
-  for (let attempt = 0; attempt < 40; attempt += 1) {
-    if (child.exitCode !== null) {
+  const deadline = performance.now() + healthTimeoutMs;
+  while (performance.now() < deadline) {
+    if (child.exitCode !== null || child.signalCode !== null) {
       throw new Error(`Artifact exited before health check:\n${output}`);
     }
     try {
@@ -46,7 +49,9 @@ async function waitForHealth() {
     }
     await new Promise(resolve => setTimeout(resolve, 100));
   }
-  throw new Error(`Artifact did not become healthy:\n${output}`);
+  throw new Error(
+    `Artifact did not become healthy within ${healthTimeoutMs}ms:\n${output}`,
+  );
 }
 
 async function stopChild() {
