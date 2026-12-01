@@ -1,22 +1,17 @@
+const { setTimeout: sleep } = require('node:timers/promises');
 const axios = require('axios');
 const { normalizeId, normalizeRound } = require('./normalization');
-const { isValidSubmitterPublicKey } = require('../../lib/proof-validation');
+const { EVIDENCE_PROVIDER } = require('../../config/consensus');
+const {
+  isValidSubmitterPublicKey,
+  OBSERVATION_RECORD_KEYS,
+  validateProofPayload,
+} = require('../../lib/proof-validation');
 
 const X_API_BASE_URL = 'https://api.x.com/2';
 const MAX_GET_RETRIES = 2;
 const MAX_RETRY_DELAY_MS = 30000;
 const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024;
-const OBSERVATION_RECORD_KEYS = Object.freeze([
-  'action',
-  'id',
-  'provider',
-  'round',
-  'schemaVersion',
-  'submitterPublicKey',
-  'targetUserId',
-  'taskId',
-  'tweetId',
-]);
 const TRANSIENT_NETWORK_CODES = new Set([
   'EAI_AGAIN',
   'ECONNABORTED',
@@ -90,16 +85,21 @@ async function abortableSleep(sleep, delayMs, signal) {
   if (!signal) return sleep(delayMs);
   if (signal.aborted) throw sanitizedRequestError(null, false, true);
   let onAbort;
+  const cancellation = new Promise((_resolve, reject) => {
+    onAbort = () => reject(sanitizedRequestError(null, false, true));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
   try {
     await Promise.race([
-      sleep(delayMs),
-      new Promise((_resolve, reject) => {
-        onAbort = () => reject(sanitizedRequestError(null, false, true));
-        signal.addEventListener('abort', onAbort, { once: true });
-      }),
+      cancellation,
+      Promise.resolve().then(() => sleep(delayMs, signal)),
     ]);
+  } catch (error) {
+    if (isAbortError(error, signal))
+      throw sanitizedRequestError(null, false, true);
+    throw error;
   } finally {
-    if (onAbort) signal.removeEventListener('abort', onAbort);
+    signal.removeEventListener('abort', onAbort);
   }
 }
 
@@ -143,7 +143,7 @@ class XApiClient {
         ? Math.min(options.maxResponseBytes, DEFAULT_MAX_RESPONSE_BYTES)
         : DEFAULT_MAX_RESPONSE_BYTES;
     this.sleep =
-      options.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
+      options.sleep || ((ms, signal) => sleep(ms, undefined, { signal }));
     this.random = options.random || Math.random;
     this.nowMs = options.nowMs || Date.now;
     this.transport =
@@ -318,7 +318,7 @@ class XApiClient {
       seenIds.add(tweetId);
       records.push({
         schemaVersion: 1,
-        provider: 'x-api-v2',
+        provider: EVIDENCE_PROVIDER,
         action: 'observe',
         id: tweetId,
         tweetId,
@@ -337,48 +337,19 @@ class XApiClient {
   /** Rehydrate and verify every ID; no hydrated X Content is persisted. */
   async verifyObservationBatch(records, context = {}) {
     try {
-      if (!Array.isArray(records) || records.length !== 1) return false;
-      const expectedRound = normalizeRound(context.round);
       const expectedUserId = normalizeId(context.target?.userId);
-      const expectedSubmitterPublicKey = context.submitterPublicKey;
-      const expectedTaskId = context.taskId;
-      if (
-        expectedRound === null ||
-        !expectedUserId ||
-        !isValidSubmitterPublicKey(expectedSubmitterPublicKey) ||
-        !isValidSubmitterPublicKey(expectedTaskId)
-      )
-        return false;
-      const ids = [];
-      for (const record of records) {
-        const tweetId = normalizeId(record?.tweetId);
-        const exactKeys = Object.keys(record || {}).sort();
-        if (
-          exactKeys.length !== OBSERVATION_RECORD_KEYS.length ||
-          exactKeys.some(
-            (key, index) => key !== OBSERVATION_RECORD_KEYS[index],
-          ) ||
-          record?.schemaVersion !== 1 ||
-          record?.provider !== 'x-api-v2' ||
-          record?.action !== 'observe' ||
-          normalizeId(record.id) !== tweetId ||
-          normalizeRound(record.round) !== expectedRound ||
-          record.submitterPublicKey !== expectedSubmitterPublicKey ||
-          record.taskId !== expectedTaskId ||
-          normalizeId(record.targetUserId) !== expectedUserId
-        ) {
-          return false;
-        }
-        ids.push(tweetId);
-      }
-      if (new Set(ids).size !== ids.length) return false;
+      validateProofPayload(records, {
+        round: normalizeRound(context.round),
+        expectedTarget: { userId: expectedUserId },
+        expectedProvider: EVIDENCE_PROVIDER,
+        submitterPublicKey: context.submitterPublicKey,
+        taskId: context.taskId,
+      });
 
-      const tweets = await this.getTweets(ids, { signal: context.signal });
-      for (let index = 0; index < records.length; index++) {
-        if (normalizeId(tweets[index]?.author_id) !== expectedUserId)
-          return false;
-      }
-      return true;
+      const [tweet] = await this.getTweets([records[0].tweetId], {
+        signal: context.signal,
+      });
+      return normalizeId(tweet?.author_id) === expectedUserId;
     } catch {
       return false;
     }
